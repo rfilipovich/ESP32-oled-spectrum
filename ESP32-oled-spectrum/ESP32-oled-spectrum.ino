@@ -14,7 +14,8 @@
 
 #include <driver/i2s.h>
 #include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h> // includes references to both Wire.h and Spi.h
+//#include <Adafruit_SSD1306.h> // includes references to both Wire.h and Spi.h
+#include <Adafruit_SH110X.h>
 
 #include "buffer.h"
 #include "kiss_fftr.h"
@@ -28,7 +29,6 @@ const adc1_channel_t adc_channel = ADC1_CHANNEL_0; // Connect DC-biased line sig
 const float fft_mag_cutoff = 15.0; // factor used for cutting off noise in raw spectrum, raise if noise is in the output
 const int screen_width = 128; // px, width of screen
 const int screen_height = 64; // px, height of screen
-// #define SPI_SSD1306 // Uncomment if using a SPI SSD1306 OLED, also injects an interp routine for 3x the "frame rate"
 
 // Critical constants, not intended for end-user modification
 const int N_samples = 6144; // FFT length, prime factorication should contain as many 2s as possible, affects performance
@@ -55,15 +55,11 @@ cq_kernels_t kernels; // will point to kernels allocated in dynamic memory
 int frames; volatile int refresh; // benchmarking variables
 fftBuffer<float, N_samples> analogBuffer; // for samples
 volatile bool colBuffer_swap_ready = false; doubleBuffer<float, N_columns> colBuffer; // for CQT out before post-processing
-#ifdef SPI_SSD1306
-Adafruit_SSD1306 display(screen_width, screen_height, &SPI, 16, 17, 5, 10000000UL);
-#else
-Adafruit_SSD1306 display(screen_width, screen_height, &Wire, -1, 1000000UL);
-#endif
+Adafruit_SH1106G display(screen_width, screen_height, &Wire, -1, 1000000UL);
 
 void screen_Task_routine(void *pvParameters){
     colBuffer.alloc();
-    display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+    display.begin(0x3c, true);
     display.clearDisplay();
     display.display();
     
@@ -73,28 +69,10 @@ void screen_Task_routine(void *pvParameters){
             *y_2 = (float*)calloc(N_columns, sizeof(float)),
             *x_1 = (float*)calloc(N_columns, sizeof(float)),
             *x_2 = (float*)calloc(N_columns, sizeof(float));
-    #ifdef SPI_SSD1306
-    int cycle_state = 0;
-    #endif
 
     delay(1000); // give time for the other tasks to allocate memory
 
     while(true){
-        #ifdef SPI_SSD1306
-        const int interpolation_factor = 2; // 2x the "frame rate"
-        const int update_rate = calc_rate*interpolation_factor;
-        if(cycle_state == interpolation_factor-1){
-            while(!colBuffer_swap_ready); // spin-wait until the buffer is ready
-            colBuffer.swap();
-            colBuffer_swap_ready = false;
-            cycle_state = 0;
-        }
-        else{
-            cycle_state++;
-            while(micros()-currentMicros < 1000000/update_rate);
-        }
-        currentMicros = micros();
-        #else
         const int update_rate = 89;
         while(micros()-currentMicros < 1000000/update_rate);
         currentMicros = micros();
@@ -102,24 +80,14 @@ void screen_Task_routine(void *pvParameters){
             colBuffer.swap();
             colBuffer_swap_ready = false;
         }
-        #endif
 
         for(int i = 0; i < N_columns; i++){
             float x = colBuffer.readBuffer[i]-dB_min;
             if(x < 0) x = 0;
-            #ifdef SPI_SSD1306
-            // upsampling by inserting zeros then filtering, rather than holding x for extended time 
-            //  (called zero-order hold) then filtering
-            if(cycle_state == 0) x *= interpolation_factor;
-            else x = 0;
-            // 2nd-order Butterworth IIR with cutoff at 10Hz (240Hz "sampling") as an interpolator
-            y[i] = 0.014401440346511*x+0.028802880693022*x_1[i]+0.014401440346511*x_2[i] \
-                +1.632993161855452*y_1[i]-0.690598923241497*y_2[i];
-            #else
+
             // 2nd-order Butterworth IIR with cutoff at 10Hz (89Hz "sampling") as a filter
             y[i] = 0.081926471866054*x+0.163852943732109*x_1[i]+0.081926471866054*x_2[i] \
                 +1.043326781704508*y_1[i]-0.371032669168726*y_2[i];
-            #endif
 
             x_2[i] = x_1[i];
             x_1[i] = x;
@@ -128,11 +96,11 @@ void screen_Task_routine(void *pvParameters){
         }
 
         display.clearDisplay();
-        display.drawFastHLine(0, screen_height-1, screen_width, WHITE);
+        display.drawFastHLine(0, screen_height-1, screen_width, SH110X_WHITE);
         const int col_px = screen_width/N_columns;
         for(int i = 0; i < N_columns; i++){
             int length = y[i]*((float)screen_height/(dB_max-dB_min));
-            display.fillRect(i*col_px-col_width, screen_height-length, col_width, length, WHITE);
+            display.fillRect(i*col_px-col_width, screen_height-length, col_width, length, SH110X_WHITE);
         }
         display.display();
         
@@ -284,7 +252,7 @@ void setup() {
     kernels = generate_kernels(cq_cfg);
     kernels = reallocate_kernels(kernels, cq_cfg);
 
-    disableCore0WDT(); // disable the watchdog in order to let screen_Task_routine spin-wait
+    //!!!!disableCore0WDT(); // disable the watchdog in order to let screen_Task_routine spin-wait
     
     xTaskCreatePinnedToCore(screen_Task_routine, "screen", 2500, NULL, configMAX_PRIORITIES-1, new TaskHandle_t, 0);
     xTaskCreatePinnedToCore(comp_Task_routine, "comp", 2500, NULL, configMAX_PRIORITIES-1, new TaskHandle_t, 1);
